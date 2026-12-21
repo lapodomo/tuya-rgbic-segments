@@ -92,3 +92,25 @@ set_segments:
           options:
           - individual
           - full_pattern
+    mode:
+      name: Segment mode
+      description: rgb paints the segments a colour; white paints them white on the white LEDs (brightness + temperature),
+        each call with its own white. Needs preserve_background or background_mode white.
+      selector:
+        select:
+          options:
+          - rgb
+          - white
+    temperature:
+      name: Segment temperature
+      description: For mode white. 0 = warm, 1000 = cold.
+      selector:
+        number:
+          min: 0
+          max: 1000
+          mode: box
+    grouped:
+      name: Grouped
+      description: Send all selected segments in one message instead of one per segment (much faster).
+      selector:
+        boolean: {}
