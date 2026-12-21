@@ -30,6 +30,9 @@ SCHEMA = vol.Schema({
     vol.Optional("erase", default=False): bool,
     vol.Optional("clear_others", default=False): bool,
     vol.Optional("write_mode", default="individual"): vol.In(["individual", "full_pattern"]),
+    vol.Optional("mode", default="rgb"): vol.In(["rgb", "white"]),
+    vol.Optional("temperature", default=0): vol.All(vol.Coerce(int), vol.Range(min=0, max=1000)),
+    vol.Optional("grouped", default=False): bool,
 })
 
 def encode(packet):
@@ -40,6 +43,19 @@ def encode_segment_command(segment, color, erase=False):
         color = (0, 0, 0)
     return encode(bytes.fromhex("00020014") + bytes([2 if erase else 1])
                   + struct.pack(">HHH", *color) + bytes([0x81, segment]))
+
+def encode_group_command(segments, color, erase=False):
+    """All selected segments in one DP 103 message: 0x80 + count, then the segment numbers."""
+    if erase:
+        color = (0, 0, 0)
+    return encode(bytes.fromhex("00020014") + bytes([2 if erase else 1])
+                  + struct.pack(">HHH", *color) + bytes([0x80 + len(segments)] + segments))
+
+def encode_white_segments(segments, brightness, temperature):
+    """Selected segments white on the white LEDs, in one message. White mode with segments needs two padding
+    bytes after brightness and temperature (Tuya's paint_colour_1 formatter); without them the list is misread."""
+    return encode(bytes.fromhex("0000001401") + struct.pack(">HH", brightness, temperature)
+                  + bytes([0, 0, 0x80 + len(segments)] + segments))
 
 def encode_full_pattern(segments, foreground, background, erase=False):
     selected = set(segments)
@@ -76,6 +92,9 @@ async def async_setup(hass, config):
             raise HomeAssistantError("segments mag niet leeg zijn; gebruik 1 t/m 20.")
         preserve = data["preserve_background"]
         white = data["background_mode"] == "white"
+        white_segments = data["mode"] == "white"
+        if white_segments and not (preserve or white):
+            raise HomeAssistantError("mode: white vereist preserve_background: true of background_mode: white.")
         if preserve and (data["clear_others"] or data["write_mode"] != "individual"):
             raise HomeAssistantError("preserve_background vereist clear_others: false en write_mode: individual.")
         configured = set()
@@ -94,11 +113,23 @@ async def async_setup(hass, config):
         background = (round(data["background_hue"]) % 360, round(data["background_saturation"] * 10), round(data["background_brightness"] * 10))
         if not preserve and not white and data["write_mode"] == "full_pattern" and not data["clear_others"]:
             raise HomeAssistantError("RGB full_pattern vereist clear_others: true.")
+        white_command = encode_white_segments(segments, max(10, round(data["brightness"] * 10)), data["temperature"])
+
+        async def paint_selected(delay):
+            if white_segments and not erase:
+                await device.async_set_properties({"103": white_command})
+            elif data["grouped"]:
+                await device.async_set_properties({"103": encode_group_command(segments, foreground, erase)})
+            else:
+                for segment in segments:
+                    await device.async_set_properties({"103": encode_segment_command(segment, foreground, erase)})
+                    if delay:
+                        await asyncio.sleep(COMMAND_DELAY)
+
         lock = locks.setdefault(device.unique_id, asyncio.Lock())
         async with lock:
             if preserve:
-                for segment in segments:
-                    await device.async_set_properties({"103": encode_segment_command(segment, foreground, erase)})
+                await paint_selected(delay=False)
                 return
             if white:
                 brightness = round(data["background_brightness"] * 10)
@@ -107,9 +138,7 @@ async def async_setup(hass, config):
                 await asyncio.sleep(COMMAND_DELAY)
                 await device.async_set_properties({"103": encode_white_background(brightness, temperature)})
                 await asyncio.sleep(COMMAND_DELAY)
-                for segment in segments:
-                    await device.async_set_properties({"103": encode_segment_command(segment, foreground, erase)})
-                    await asyncio.sleep(COMMAND_DELAY)
+                await paint_selected(delay=True)
                 return
             await device.async_set_properties({"20": True, "21": "colour"})
             await asyncio.sleep(COMMAND_DELAY)
